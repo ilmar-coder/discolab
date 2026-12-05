@@ -29,6 +29,8 @@ enum Msg {
     Scan(String, ScanEvent),
     SelfTest(Result<String, String>),
     BenchTemp(f64, f64),
+    Listed(f32),
+    SmartAllDone,
     Cap(CapEvent),
     Raw(BenchEvent),
     Repair(String, RepairEvent),
@@ -199,6 +201,9 @@ pub struct App {
     update_status: String,
     update_busy: bool,
     update_dismissed: bool,
+    refresh_started: Option<std::time::Instant>,
+    list_secs: Option<f32>,
+    dest_cache: Option<((usize, bool, String), Option<Volume>)>,
 }
 
 impl App {
@@ -310,6 +315,9 @@ impl App {
             update_status: String::new(),
             update_busy: false,
             update_dismissed: false,
+            refresh_started: None,
+            list_secs: None,
+            dest_cache: None,
         };
         discolab_core::update::cleanup_old();
         app.refresh_devices();
@@ -329,20 +337,34 @@ impl App {
     fn refresh_devices(&mut self) {
         self.status = "Procurando discos…".into();
         self.scanning_devices = true;
+        self.refresh_started = Some(std::time::Instant::now());
+        self.list_secs = None;
         let ctx = self.ctx.clone();
         self.spawn(move |tx| {
+            let t0 = std::time::Instant::now();
             let devs = list_devices();
             let vols = list_volumes();
+            let _ = tx.send(Msg::Listed(t0.elapsed().as_secs_f32()));
             let _ = tx.send(Msg::Devices(devs.clone(), vols));
             ctx.request_repaint();
-            for d in devs {
-                if d.smart_path.is_empty() {
-                    continue;
-                }
-                let s = read_smart(&d);
-                let _ = tx.send(Msg::Smart(d.name.clone(), Box::new(s)));
-                ctx.request_repaint();
+            // SMART de todos os discos ao mesmo tempo (antes: um após o outro).
+            let handles: Vec<_> = devs
+                .into_iter()
+                .filter(|d| !d.smart_path.is_empty())
+                .map(|d| {
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let s = read_smart(&d);
+                        let _ = tx.send(Msg::Smart(d.name.clone(), Box::new(s)));
+                        ctx.request_repaint();
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
             }
+            let _ = tx.send(Msg::SmartAllDone);
         });
     }
 
@@ -441,6 +463,7 @@ impl App {
                     }
                     self.devices = d;
                     self.volumes = v;
+                    self.dest_cache = None;
                     // Mantém a seleção; um disco USB recém-conectado ganha o foco.
                     self.sel = prev.and_then(|p| self.devices.iter().position(|x| x.name == p)).unwrap_or(0);
                     if let Some(i) = self
@@ -479,6 +502,18 @@ impl App {
                 }
                 Msg::Bench(e) => self.on_bench(e),
                 Msg::BenchTemp(t, c) => self.bench.temps.push([t, c]),
+                Msg::Listed(secs) => self.list_secs = Some(secs),
+                Msg::SmartAllDone => {
+                    if let Some(t0) = self.refresh_started.take() {
+                        self.status = format!(
+                            "{} disco(s) · {} volume(s) · lista em {:.2} s · SMART em {:.1} s",
+                            self.devices.len(),
+                            self.volumes.len(),
+                            self.list_secs.unwrap_or(0.0),
+                            t0.elapsed().as_secs_f32()
+                        );
+                    }
+                }
                 Msg::Scan(name, e) => self.on_scan(&name, e),
                 Msg::Cap(e) => self.on_cap(e),
                 Msg::Raw(e) => self.on_raw(e),
@@ -1342,7 +1377,19 @@ impl App {
     }
 
     /// Volume que contém o destino escolhido (para espaço livre e alertas).
-    fn dest_volume(&self) -> Option<Volume> {
+    fn dest_volume(&mut self) -> Option<Volume> {
+        let key = (self.bench.vol, self.bench.custom, self.bench.dir.clone());
+        if let Some((k, v)) = &self.dest_cache {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = self.dest_volume_uncached();
+        self.dest_cache = Some((key, v.clone()));
+        v
+    }
+
+    fn dest_volume_uncached(&self) -> Option<Volume> {
         let dir = self.bench_dir()?;
         let dir = discolab_core::util::canonical(&dir);
         self.volumes.iter().filter(|v| dir.starts_with(&v.mount)).max_by_key(|v| v.mount.as_os_str().len()).cloned()
@@ -2184,6 +2231,23 @@ impl App {
             if !self.update_status.is_empty() {
                 ui.label(RichText::new(&self.update_status).small().color(MUTED()));
             }
+            #[cfg(not(target_os = "android"))]
+            {
+                ui.add_space(6.0);
+                let cur = renderer_name();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Modo de vídeo:").color(MUTED()));
+                    for (k, l) in [("glow", "OpenGL (mais compatível)"), ("wgpu", "Moderno (wgpu)")] {
+                        if ui.selectable_label(cur == k, l).clicked() && cur != k {
+                            save_pref("renderer", k);
+                            self.status = "Modo de vídeo alterado: vale ao reabrir o DiscoLab.".into();
+                        }
+                    }
+                });
+                if self.status.starts_with("Modo de vídeo") {
+                    ui.label(RichText::new(&self.status).small().color(ACCENT()));
+                }
+            }
         });
         ui.add_space(10.0);
         card(ui, |ui| {
@@ -2320,11 +2384,28 @@ impl eframe::App for App {
     }
 }
 
+/// Modo de vídeo: "glow" (OpenGL) ou "wgpu". Variável DISCOLAB_RENDERER > preferência > padrão.
+/// No Windows o padrão é OpenGL: inicia mais rápido e é mais fluido em vídeo integrado antigo.
+pub fn renderer_name() -> String {
+    std::env::var("DISCOLAB_RENDERER")
+        .ok()
+        .or_else(|| load_prefs().get("renderer").cloned())
+        .filter(|r| r == "glow" || r == "wgpu")
+        .unwrap_or_else(|| if cfg!(windows) { "glow".into() } else { "wgpu".into() })
+}
+
 pub fn options() -> eframe::NativeOptions {
-    eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut o = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0]).with_min_inner_size([380.0, 480.0]).with_title("DiscoLab"),
         ..Default::default()
+    };
+    #[cfg(not(target_os = "android"))]
+    {
+        o.renderer = if renderer_name() == "glow" { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
+        o.glow_options.vsync = true;
     }
+    o
 }
 
 pub fn run(options: eframe::NativeOptions) -> eframe::Result {

@@ -150,6 +150,11 @@ impl SmartReport {
 
 /// Localiza o executável do smartctl (PATH, locais comuns ou ao lado do app).
 pub fn find_smartctl() -> Option<PathBuf> {
+    static ONCE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(locate_smartctl).clone()
+}
+
+fn locate_smartctl() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "smartctl.exe" } else { "smartctl" };
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(me) = std::env::current_exe() {
@@ -181,6 +186,13 @@ pub fn find_smartctl() -> Option<PathBuf> {
 /// Versão do smartctl embutida no executável (Windows), extraída para a pasta temporária.
 #[cfg(embedded_smartctl)]
 pub fn embedded_smartctl() -> Option<PathBuf> {
+    // Extração única, mesmo com várias leituras SMART em paralelo.
+    static ONCE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(extract_embedded).clone()
+}
+
+#[cfg(embedded_smartctl)]
+fn extract_embedded() -> Option<PathBuf> {
     static BYTES: &[u8] = include_bytes!(env!("DISCOLAB_SMARTCTL_PATH"));
     let dir = std::env::temp_dir().join("DiscoLab");
     let path = dir.join(format!("smartctl-{}.exe", BYTES.len()));

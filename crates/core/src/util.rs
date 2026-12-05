@@ -80,11 +80,27 @@ fn check_elevated() -> bool {
     }
     #[cfg(windows)]
     {
-        // "net session" só funciona como Administrador.
-        let mut c = Command::new("net");
-        c.arg("session");
-        hide_window(&mut c);
-        c.output().map(|o| o.status.success()).unwrap_or(false)
+        // Token do processo (instantâneo; antes usava "net session", que levava segundos).
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut tok: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+                return false;
+            }
+            let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                tok,
+                TokenElevation,
+                &mut e as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(tok);
+            ok != 0 && e.TokenIsElevated != 0
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {

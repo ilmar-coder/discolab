@@ -165,7 +165,9 @@ pub fn list_devices() -> Vec<Device> {
     }
     #[cfg(windows)]
     {
-        list_windows()
+        // API nativa (milissegundos); PowerShell só como último recurso.
+        let v = win::list_native();
+        if v.is_empty() { list_windows() } else { v }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
     {
@@ -454,4 +456,155 @@ pub fn parse_windows_disks(json: &str) -> Vec<Device> {
     }
     out.sort_by_key(|d| d.name.trim_start_matches("PhysicalDrive").parse::<u32>().unwrap_or(0));
     out
+}
+
+// ---------------------------------------------------------------- Windows (API nativa)
+
+#[cfg(windows)]
+mod win {
+    use super::{Device, DriveKind};
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLogicalDrives, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+        StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    };
+
+    struct H(HANDLE);
+    impl Drop for H {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Abre um dispositivo só para consultas (acesso 0: não exige administrador).
+    fn open_query(path: &str) -> Option<H> {
+        let w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(w.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+        };
+        (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(H(h))
+    }
+
+    fn ioctl(h: &H, code: u32, input: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                code,
+                input.as_ptr() as *const c_void,
+                input.len() as u32,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(ret as usize)
+    }
+
+    fn query(h: &H, prop: i32, out: &mut [u8]) -> Option<usize> {
+        let q = STORAGE_PROPERTY_QUERY { PropertyId: prop, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+        let qb = unsafe { std::slice::from_raw_parts(&q as *const _ as *const u8, std::mem::size_of::<STORAGE_PROPERTY_QUERY>()) };
+        ioctl(h, IOCTL_STORAGE_QUERY_PROPERTY, qb, out)
+    }
+
+    fn cstr(buf: &[u8], off: u32) -> String {
+        let off = off as usize;
+        if off == 0 || off >= buf.len() {
+            return String::new();
+        }
+        let end = buf[off..].iter().position(|b| *b == 0).map(|p| off + p).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[off..end]).trim().to_string()
+    }
+
+    fn disk_number(h: &H) -> Option<u32> {
+        let mut out = [0u8; std::mem::size_of::<STORAGE_DEVICE_NUMBER>()];
+        ioctl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut out)?;
+        let n: STORAGE_DEVICE_NUMBER = unsafe { std::ptr::read_unaligned(out.as_ptr() as *const _) };
+        Some(n.DeviceNumber)
+    }
+
+    pub fn list_native() -> Vec<Device> {
+        // letras de unidade → número do disco físico
+        let mut letters: Vec<(u32, String)> = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let l = (b'A' + i as u8) as char;
+            if let Some(h) = open_query(&format!(r"\\.\{l}:")) {
+                if let Some(n) = disk_number(&h) {
+                    letters.push((n, format!(r"{l}:\")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for n in 0..64u32 {
+            let Some(h) = open_query(&format!(r"\\.\PhysicalDrive{n}")) else { continue };
+            let mut buf = vec![0u8; 1024];
+            let Some(len) = query(&h, StorageDeviceProperty, &mut buf) else { continue };
+            if len < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                continue;
+            }
+            let d: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
+            let vendor = cstr(&buf, d.VendorIdOffset);
+            let product = cstr(&buf, d.ProductIdOffset);
+            let model = if vendor.is_empty() || product.starts_with(&vendor) { product.clone() } else { format!("{vendor} {product}") };
+            let mut geo = [0u8; 256];
+            let size = ioctl(&h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geo)
+                .map(|_| unsafe { std::ptr::read_unaligned(geo.as_ptr() as *const DISK_GEOMETRY_EX) }.DiskSize.max(0) as u64)
+                .unwrap_or(0);
+            let mut sp = [0u8; std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+            let seek = query(&h, StorageDeviceSeekPenaltyProperty, &mut sp)
+                .map(|_| unsafe { std::ptr::read_unaligned(sp.as_ptr() as *const DEVICE_SEEK_PENALTY_DESCRIPTOR) }.IncursSeekPenalty);
+            let bus_code = d.BusType as i32;
+            let bus = match bus_code {
+                17 => "NVMe",
+                11 => "SATA",
+                7 => "USB",
+                3 => "ATA",
+                10 => "SAS",
+                8 => "RAID",
+                12 => "SD",
+                13 => "MMC",
+                19 => "UFS",
+                1 => "SCSI",
+                15 => "Virtual",
+                _ => "Outro",
+            };
+            let kind = match (bus_code, seek) {
+                (17, _) => DriveKind::Nvme,
+                (7, _) => DriveKind::Usb,
+                (12, _) => DriveKind::SdCard,
+                (13, _) => DriveKind::Emmc,
+                (19, _) => DriveKind::Ufs,
+                (_, Some(true)) => DriveKind::Hdd,
+                (_, Some(false)) => DriveKind::SataSsd,
+                _ => DriveKind::Unknown,
+            };
+            let serial = cstr(&buf, d.SerialNumberOffset);
+            let fw = cstr(&buf, d.ProductRevisionOffset);
+            out.push(Device {
+                name: format!("PhysicalDrive{n}"),
+                smart_path: format!("/dev/pd{n}"),
+                raw_path: format!(r"\\.\PhysicalDrive{n}"),
+                model: if model.is_empty() { format!("Disco {n}") } else { model },
+                serial: Some(serial).filter(|s| !s.is_empty()),
+                firmware: Some(fw).filter(|s| !s.is_empty()),
+                size_bytes: size,
+                kind,
+                bus: bus.into(),
+                removable: d.RemovableMedia || bus_code == 7,
+                mount_points: letters.iter().filter(|(d, _)| *d == n).map(|(_, l)| l.clone()).collect(),
+                sysfs: None,
+                os_health: None,
+            });
+        }
+        out
+    }
 }

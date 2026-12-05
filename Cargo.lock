@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "discolab"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "discolab-core",
  "eframe",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "discolab-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "discolab-core",
  "serde_json",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "discolab-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "jni 0.21.1",
@@ -863,6 +863,7 @@ dependencies = [
  "sha2",
  "sysinfo",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -946,6 +947,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",

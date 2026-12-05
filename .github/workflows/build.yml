@@ -76,6 +76,12 @@ jobs:
           "DISCOLAB_SMARTCTL=$((Resolve-Path sm/smartctl.exe).Path)" >> $env:GITHUB_ENV
       - run: cargo test -p discolab-core
       - run: cargo build --release -p discolab -p discolab-cli
+      - name: Listagem nativa de discos (tempo)
+        shell: pwsh
+        run: |
+          $t = Measure-Command { target/release/discolab-cli.exe list | Out-Host }
+          "Listagem em {0:N2} s" -f $t.TotalSeconds
+          if ($t.TotalSeconds -gt 5) { throw "listagem lenta demais" }
       - name: Zip
         shell: pwsh
         run: |
